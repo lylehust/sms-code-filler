@@ -51,30 +51,42 @@ elif [ "$(uname -m)" = "x86_64" ] && [ -x "${DIST}/x86_64/sms_host" ] && [ -x "$
   COMPILED_DIR="${DIST}/x86_64"
 fi
 if [ -n "${COMPILED_DIR}" ]; then
-  COMPILED=1
+  # Email support was added in 1.2.0. Old dist binaries cannot read mail, so
+  # fall back to the (readable) Python source rather than silently installing
+  # an add-on that only handles SMS.
+  if [ -f "${COMPILED_DIR}/FEATURES" ] && grep -qw "mail" "${COMPILED_DIR}/FEATURES"; then
+    COMPILED=1
+  else
+    echo "  NOTE: compiled binaries in ${COMPILED_DIR} predate Apple Mail support;"
+    echo "        installing the Python source instead (requires python3)."
+    COMPILED_DIR=""
+  fi
 fi
 
 if [ "${COMPILED}" = "1" ]; then
   echo "  Installing COMPILED (Nuitka) host from ${COMPILED_DIR}…"
-  cp "${COMPILED_DIR}/sms_host" "${COMPILED_DIR}/sms_reader" "${INSTALL_DIR}/"
-  # Nuitka standalone binaries link libpython via @executable_path, so copy it
-  # beside them. (Cython builds used a sms_common*.so instead.)
-  if ls "${COMPILED_DIR}"/libpython*.dylib >/dev/null 2>&1; then
-    cp "${COMPILED_DIR}"/libpython*.dylib "${INSTALL_DIR}/"
-  fi
-  if ls "${COMPILED_DIR}"/sms_common*.so >/dev/null 2>&1; then
-    cp "${COMPILED_DIR}"/sms_common*.so "${INSTALL_DIR}/"
-  fi
+  # Replace the previous runtime (binaries, Python dylib, extension modules)
+  # while preserving the cache, logs, and backups in INSTALL_DIR.
+  shopt -s nullglob
+  rm -f "${INSTALL_DIR}/sms_host" "${INSTALL_DIR}/sms_reader" \
+        "${INSTALL_DIR}/Python" "${INSTALL_DIR}"/libpython*.dylib \
+        "${INSTALL_DIR}"/*.so "${INSTALL_DIR}"/*.dylib
+  shopt -u nullglob
+  cp -R "${COMPILED_DIR}/." "${INSTALL_DIR}/"
   chmod +x "${INSTALL_DIR}/sms_host" "${INSTALL_DIR}/sms_reader"
-  # Strip download quarantine/provenance so Gatekeeper doesn't block them. Do
-  # NOT re-sign binaries that are already Developer-ID signed (notarized) — that
-  # would strip the signature and invalidate the notarization ticket. Only
-  # ad-hoc sign plain/unsigned binaries (e.g. a local build not yet notarized).
-  for b in "${INSTALL_DIR}/sms_host" "${INSTALL_DIR}/sms_reader" "${INSTALL_DIR}"/libpython*.dylib; do
+  # Strip download quarantine/provenance from every runtime file. Do NOT
+  # re-sign binaries that are already Developer-ID signed (notarized) — that
+  # would invalidate the signature. Only ad-hoc sign the two executables when
+  # they have no stable Team ID (e.g. a local Nuitka build); Nuitka already
+  # ad-hoc signs its bundled runtime files.
+  for b in "${INSTALL_DIR}"/sms_host "${INSTALL_DIR}"/sms_reader \
+           "${INSTALL_DIR}"/Python "${INSTALL_DIR}"/*.dylib "${INSTALL_DIR}"/*.so; do
     [ -e "${b}" ] || continue
     xattr -c "${b}" >/dev/null 2>&1 || true
-    if ! codesign -dv "${b}" 2>/dev/null | grep -qE "TeamIdentifier=[A-Z0-9]{10}"; then
-      codesign --force --deep --sign - "${b}" >/dev/null 2>&1 || true
+  done
+  for b in "${INSTALL_DIR}/sms_host" "${INSTALL_DIR}/sms_reader"; do
+    if ! codesign -dv "${b}" 2>&1 | grep -qE "TeamIdentifier=[A-Z0-9]{10}"; then
+      codesign --force --sign - "${b}" >/dev/null 2>&1 || true
     fi
   done
   HOST_EXEC="${INSTALL_DIR}/sms_host"
@@ -82,8 +94,10 @@ if [ "${COMPILED}" = "1" ]; then
   FDA_TARGET="${INSTALL_DIR}/sms_reader"
 else
   echo "  Installing Python source host…"
-  cp "${SCRIPT_DIR}/sms_host.py" "${SCRIPT_DIR}/sms_common.py" "${SCRIPT_DIR}/sms_reader.py" "${INSTALL_DIR}/"
-  chmod +x "${INSTALL_DIR}/sms_host.py" "${INSTALL_DIR}/sms_reader.py" "${INSTALL_DIR}/sms_common.py"
+  cp "${SCRIPT_DIR}/sms_host.py" "${SCRIPT_DIR}/sms_common.py" \
+     "${SCRIPT_DIR}/mail_common.py" "${SCRIPT_DIR}/sms_reader.py" "${INSTALL_DIR}/"
+  chmod +x "${INSTALL_DIR}/sms_host.py" "${INSTALL_DIR}/sms_reader.py" \
+           "${INSTALL_DIR}/sms_common.py" "${INSTALL_DIR}/mail_common.py"
   PYTHON_BIN=""
   for cand in "$(command -v python3.14 2>/dev/null)" "$(command -v python3 2>/dev/null)"; do
     if [ -n "${cand}" ] && [ -x "${cand}" ]; then PYTHON_BIN="${cand}"; break; fi
@@ -104,7 +118,7 @@ mkdir -p "${NM_DIR}"
 cat > "${NM_MANIFEST}" <<EOF
 {
   "name": "${HOST_NAME}",
-  "description": "SMS Code Filler: fill phone verification codes into Firefox",
+  "description": "SMS Code Filler: fill SMS and Apple Mail verification codes into Firefox",
   "path": "${HOST_EXEC}",
   "type": "stdio",
   "allowed_extensions": ["${EXT_ID}"]
